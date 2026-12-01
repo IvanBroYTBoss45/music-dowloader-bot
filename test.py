@@ -19,7 +19,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.session.aiohttp import AiohttpSession
 import yt_dlp
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnxl54jBceq2uKGM65zw2U")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR TOKEN")
 
 # ⚠️ СПИСОК USER ID ВСЕХ АДМИНОВ (добавляй сюда айдишники через запятую)
 ADMIN_IDS = [7381026134, 8536141131]
@@ -33,8 +33,10 @@ DB_PATH = "bot_database.db"
 
 
 class DownloadState(StatesGroup):
+    waiting_for_source = State()
     waiting_for_mode_choice = State()
     selecting_tracks = State()
+    waiting_for_delivery_mode = State()
 
 
 # ==================== РАБОТА С БАЗОЙ ДАННЫХ ====================
@@ -80,28 +82,33 @@ def get_stats():
 # ==============================================================
 
 
-def search_youtube_candidates(query: str, limit: int = 5) -> list[dict]:
-    """Ищет варианты треков на YouTube и возвращает список словарей с базовой инфой."""
+def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[dict]:
+    """Ищет варианты треков на YouTube ('yt') или SoundCloud ('sc')."""
+    is_sc = source == "sc"
+    prefix = f"scsearch{limit}:" if is_sc else f"ytsearch{limit}:"
+
     ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'extract_flat': True,
-        'socket_timeout': 15,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios'],
-            }
-        },
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "socket_timeout": 15,
     }
+    if not is_sc:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android", "ios"],
+            }
+        }
+
     candidates = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
-            res = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-            if res and 'entries' in res:
-                for entry in res['entries']:
+            res = ydl.extract_info(f"{prefix}{query}", download=False)
+            if res and "entries" in res:
+                for entry in res["entries"]:
                     if not entry:
                         continue
-                    duration_sec = entry.get('duration')
+                    duration_sec = entry.get("duration")
                     if duration_sec:
                         mins = int(duration_sec // 60)
                         secs = int(duration_sec % 60)
@@ -109,98 +116,159 @@ def search_youtube_candidates(query: str, limit: int = 5) -> list[dict]:
                     else:
                         dur_str = "N/A"
 
+                    target = entry.get("url") or entry.get("webpage_url") or entry.get("id")
+                    if not target:
+                        continue
+
+                    title = entry.get("title", "Без названия")
+                    uploader = entry.get("uploader")
+                    label = f"{uploader} - {title}" if is_sc and uploader else title
+
                     candidates.append({
-                        'id': entry.get('id'),
-                        'title': entry.get('title', 'Без названия'),
-                        'duration': dur_str
+                        "target": str(target),
+                        "title": label,
+                        "duration": dur_str,
                     })
         except Exception as e:
-            print(f"[ОШИБКА ПОИСКА] {query}: {e}")
+            print(f"[ОШИБКА ПОИСКА {source}] {query}: {e}")
     return candidates
 
 
-def download_by_ids_and_zip(video_targets: list[str], user_dir: Path, bot: Bot, chat_id: int, status_msg_id: int, loop: asyncio.AbstractEventLoop) -> Path:
-    """Скачивает аудио по прямому списку YouTube ID или поисковым запросам и упаковывает в ZIP."""
-    music_dir = user_dir / "music"
+def download_tracks_to_dir(
+    targets: list[str],
+    music_dir: Path,
+    source: str,
+    bot: Bot,
+    chat_id: int,
+    status_msg_id: int,
+    loop: asyncio.AbstractEventLoop,
+) -> list[Path]:
+    """Скачивает треки с YouTube или SoundCloud в MP3 и возвращает список файлов."""
     music_dir.mkdir(parents=True, exist_ok=True)
+    is_sc = source == "sc"
 
     ydl_opts = {
-        'format': 'bestaudio/best',
-        'socket_timeout': 30,
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': '320',
+        "format": "bestaudio/best",
+        "socket_timeout": 30,
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "320",
         }],
-        'outtmpl': str(music_dir / '%(title)s.%(ext)s'),
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios'],
-            }
+        "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         },
-        'headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-        }
     }
+    if not is_sc:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android", "ios"],
+            }
+        }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        for index, target in enumerate(video_targets, start=1):
-            status_text = f"⏳ Скачиваю трек {index} из {len(video_targets)}..."
-
+        for index, target in enumerate(targets, start=1):
+            status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
             asyncio.run_coroutine_threadsafe(
                 bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"),
-                loop
+                loop,
             )
 
             try:
-                # Если передан ID длинной 11 символов, формируем прямую ссылку
-                download_target = f"https://www.youtube.com/watch?v={target}" if len(target) == 11 and not " " in target else f"ytsearch1:{target}"
+                if target.startswith("http://") or target.startswith("https://"):
+                    download_target = target
+                elif not is_sc and len(target) == 11 and " " not in target:
+                    download_target = f"https://www.youtube.com/watch?v={target}"
+                else:
+                    prefix = "scsearch1:" if is_sc else "ytsearch1:"
+                    download_target = f"{prefix}{target}"
+
                 ydl.download([download_target])
             except Exception as e:
                 print(f"[ОШИБКА] Скачивание '{target}': {e}")
 
-    zip_path = user_dir / "tracks.zip"
-    downloaded_files = [f for f in music_dir.iterdir() if f.is_file()]
-
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-        for file in downloaded_files:
-            zip_file.write(file, arcname=file.name)
-
-    return zip_path
+    return [f for f in sorted(music_dir.iterdir()) if f.is_file()]
 
 
-async def execute_download_pipeline(chat_id: int, user_id: int, username: str, targets: list[str], bot: Bot):
-    """Единый пайплайн сборки архива и проверки веса перед отправкой."""
+async def execute_download_pipeline(
+    chat_id: int,
+    user_id: int,
+    username: str,
+    targets: list[str],
+    source: str,
+    delivery: str,
+    bot: Bot,
+):
+    """Единый пайплайн скачивания и отправки архивом (.zip) или отдельными файлами."""
+    if not targets:
+        await bot.send_message(chat_id, "Нет треков для скачивания!")
+        return
+
     status_msg = await bot.send_message(chat_id, f"Принято! Начинаю обработку {len(targets)} треков...")
     user_dir = Path(f"downloads/user_{user_id}_{status_msg.message_id}")
+    music_dir = user_dir / "music"
     loop = asyncio.get_running_loop()
 
     try:
-        zip_path = await asyncio.to_thread(
-            download_by_ids_and_zip, targets, user_dir, bot, chat_id, status_msg.message_id, loop
+        downloaded_files = await asyncio.to_thread(
+            download_tracks_to_dir, targets, music_dir, source, bot, chat_id, status_msg.message_id, loop
         )
 
-        if not zip_path.exists() or zip_path.stat().st_size <= 22:
-            await status_msg.edit_text("Архив получился пустым. Возможно, Ютуб заблокировал запросы.")
+        if not downloaded_files:
+            await status_msg.edit_text("Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.")
             return
 
-        zip_size = zip_path.stat().st_size
-        if zip_size > MAX_FILE_SIZE_BYTES:
-            size_mb = round(zip_size / (1024 * 1024), 2)
-            await status_msg.edit_text(
-                f"❌ Итоговый архив весит {size_mb} МБ, что превышает лимит Telegram Bot API (50 МБ).\n"
-                "Попробуйте уменьшить количество треков или выбрать менее длительные аудиозаписи."
-            )
-            return
+        if delivery == "files":
+            await status_msg.edit_text(f"🎵 Отправляю треки файлами ({len(downloaded_files)} шт.)...")
+            sent_count = 0
+            for file in downloaded_files:
+                file_size = file.stat().st_size
+                if file_size > MAX_FILE_SIZE_BYTES:
+                    size_mb = round(file_size / (1024 * 1024), 2)
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ Файл `{file.name}` весит {size_mb} МБ и превышает лимит Telegram Bot API (50 МБ) — пропущен.",
+                        parse_mode="Markdown",
+                    )
+                    continue
 
-        await status_msg.edit_text("🤐 Упаковываю в архив и отправляю...")
-        document = FSInputFile(zip_path, filename="music_archive.zip")
-        await bot.send_document(chat_id, document)
+                await bot.send_document(chat_id, FSInputFile(file, filename=file.name))
+                sent_count += 1
 
-        log_user_and_tracks(user_id, username, len(targets))
+            if sent_count > 0:
+                log_user_and_tracks(user_id, username, sent_count)
+                await status_msg.edit_text(f"✅ Готово! Отправлено файлов: {sent_count}.")
+            else:
+                await status_msg.edit_text("❌ Не удалось отправить ни один файл из-за лимита размера.")
+        else:
+            zip_path = user_dir / "tracks.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
+                for file in downloaded_files:
+                    zip_file.write(file, arcname=file.name)
+
+            if not zip_path.exists() or zip_path.stat().st_size <= 22:
+                await status_msg.edit_text("Архив получился пустым.")
+                return
+
+            zip_size = zip_path.stat().st_size
+            if zip_size > MAX_FILE_SIZE_BYTES:
+                size_mb = round(zip_size / (1024 * 1024), 2)
+                await status_msg.edit_text(
+                    f"❌ Итоговый архив весит {size_mb} МБ, что превышает лимит Telegram Bot API (50 МБ).\n"
+                    "Попробуйте уменьшить количество треков или выбрать менее длительные аудиозаписи."
+                )
+                return
+
+            await status_msg.edit_text("🤐 Упаковываю в архив и отправляю...")
+            document = FSInputFile(zip_path, filename="music_archive.zip")
+            await bot.send_document(chat_id, document)
+
+            log_user_and_tracks(user_id, username, len(downloaded_files))
+            await status_msg.edit_text("✅ Архив отправлен!")
 
     except Exception as err:
         await bot.send_message(chat_id, f"Ошибка при обработке: {err}")
@@ -212,9 +280,9 @@ async def execute_download_pipeline(chat_id: int, user_id: int, username: str, t
 @dp.message(CommandStart())
 async def start_cmd(message: Message):
     text = (
-        "Здорово! Закидывай список треков текстом (каждый с новой строки) "
+        "Здорово, зайка! Закидывай список треков текстом (каждый с новой строки) "
         f"или присылай .txt файл. Максимум {MAX_TRACKS_LIMIT} треков за раз.\n"
-        "Я всё скачаю и пришлю в ZIP-архиве."
+        "Помогу выбрать источник (YouTube / SoundCloud), режим и формат выдачи (архив или файлы)!"
     )
     await message.answer(text)
 
@@ -243,36 +311,56 @@ async def check_ffmpeg(message: Message):
         await message.answer(f"❌ FFmpeg не найден: {e}")
 
 
+async def ask_delivery_mode(chat_id: int, state: FSMContext, bot: Bot):
+    await state.set_state(DownloadState.waiting_for_delivery_mode)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📦 Архивом (.zip)", callback_data="deliv:zip"),
+            InlineKeyboardButton(text="🎵 Файлами", callback_data="deliv:files"),
+        ]
+    ])
+    await bot.send_message(chat_id, "Как скинуть готовые треки?", reply_markup=kb)
+
+
 async def show_interactive_selection_step(chat_id: int, state: FSMContext, bot: Bot):
-    """Показывает вариант выбора для очередного трека из списка."""
+    """Показывает варианты выбора для очередного трека из списка."""
     data = await state.get_data()
     raw_tracks = data.get("raw_tracks", [])
     current_index = data.get("current_index", 0)
+    source = data.get("source", "yt")
 
     if current_index >= len(raw_tracks):
-        selected_ids = data.get("selected_ids", [])
-        await state.clear()
-        await bot.send_message(chat_id, "✅ Все треки успешно выбраны! Начинаю скачивание...")
-        await execute_download_pipeline(chat_id, data["user_id"], data["username"], selected_ids, bot)
+        selected_targets = data.get("selected_targets", [])
+        await state.update_data(selected_targets=selected_targets)
+        await bot.send_message(chat_id, "✅ Все треки отобраны!")
+        await ask_delivery_mode(chat_id, state, bot)
         return
 
     track_query = raw_tracks[current_index]
-    status_msg = await bot.send_message(chat_id, f"🔍 Ищу варианты для трека `{track_query}`...", parse_mode="Markdown")
+    src_label = "SoundCloud" if source == "sc" else "YouTube"
+    status_msg = await bot.send_message(
+        chat_id,
+        f"🔍 Ищу варианты ({src_label}) для трека `{track_query}`...",
+        parse_mode="Markdown",
+    )
 
-    candidates = await asyncio.to_thread(search_youtube_candidates, track_query, 5)
+    candidates = await asyncio.to_thread(search_candidates, track_query, source, 5)
 
     if not candidates:
-        selected_ids = data.get("selected_ids", [])
-        selected_ids.append(track_query)
-        await state.update_data(selected_ids=selected_ids, current_index=current_index + 1)
+        selected_targets = data.get("selected_targets", [])
+        selected_targets.append(track_query)
+        await state.update_data(selected_targets=selected_targets, current_index=current_index + 1, current_candidates=[])
         await bot.delete_message(chat_id, status_msg.message_id)
         await show_interactive_selection_step(chat_id, state, bot)
         return
 
+    await state.update_data(current_candidates=candidates)
+
     keyboard_builder = []
-    for cand in candidates:
-        btn_text = f"{cand['title'][:40]}... ({cand['duration']})" if len(cand['title']) > 40 else f"{cand['title']} ({cand['duration']})"
-        keyboard_builder.append([InlineKeyboardButton(text=btn_text, callback_data=f"sel:{cand['id']}")])
+    for idx, cand in enumerate(candidates):
+        title_short = f"{cand['title'][:38]}..." if len(cand["title"]) > 38 else cand["title"]
+        btn_text = f"{title_short} ({cand['duration']})"
+        keyboard_builder.append([InlineKeyboardButton(text=btn_text, callback_data=f"sel:{idx}")])
 
     keyboard_builder.append([InlineKeyboardButton(text="⏭ Пропустить трек", callback_data="sel:skip")])
 
@@ -280,9 +368,10 @@ async def show_interactive_selection_step(chat_id: int, state: FSMContext, bot: 
     await bot.delete_message(chat_id, status_msg.message_id)
     await bot.send_message(
         chat_id,
-        f"🎵 **Трек {current_index + 1} из {len(raw_tracks)}:**\nЗапрос: `{track_query}`\nВыберите подходящий вариант:",
+        f"🎵 **Трек {current_index + 1} из {len(raw_tracks)}** [{src_label}]:\n"
+        f"Запрос: `{track_query}`\nВыберите подходящий вариант:",
         reply_markup=kb,
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -298,26 +387,52 @@ async def initiate_tracks_flow(message: Message, tracks: list[str], state: FSMCo
         )
         return
 
-    await state.set_state(DownloadState.waiting_for_mode_choice)
+    await state.set_state(DownloadState.waiting_for_source)
     await state.update_data(
         raw_tracks=tracks,
-        selected_ids=[],
+        selected_targets=[],
         current_index=0,
+        current_candidates=[],
+        source="yt",
+        mode="auto",
+        delivery="zip",
         user_id=message.from_user.id,
-        username=message.from_user.username
+        username=message.from_user.username,
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🎯 Выбрать каждый трек вручную", callback_data="mode:manual"),
-            InlineKeyboardButton(text="⚡ Скачать автоматически", callback_data="mode:auto")
+            InlineKeyboardButton(text="▶️ YouTube", callback_data="src:yt"),
+            InlineKeyboardButton(text="☁️ SoundCloud", callback_data="src:sc"),
         ]
     ])
 
     await message.answer(
-        f"Принято {len(tracks)} треков!\nЖелаете выбрать конкретные версии вручную через кнопки или скачать автоматически?",
-        reply_markup=kb
+        f"Принято {len(tracks)} треков, зайка! Откуда будем тянуть?",
+        reply_markup=kb,
     )
+
+
+@dp.callback_query(DownloadState.waiting_for_source, F.data.startswith("src:"))
+async def handle_source_choice(callback: CallbackQuery, state: FSMContext):
+    source = callback.data.split(":")[1]
+    await state.update_data(source=source)
+    await state.set_state(DownloadState.waiting_for_mode_choice)
+
+    src_name = "SoundCloud" if source == "sc" else "YouTube"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🎯 Выбрать каждый трек вручную", callback_data="mode:manual"),
+            InlineKeyboardButton(text="⚡ Скачать автоматически", callback_data="mode:auto"),
+        ]
+    ])
+
+    await callback.message.edit_text(
+        f"Источник: **{src_name}**.\nВыбрать конкретные версии вручную через кнопки или скачать автоматически?",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+    await callback.answer()
 
 
 @dp.callback_query(DownloadState.waiting_for_mode_choice, F.data.startswith("mode:"))
@@ -327,14 +442,13 @@ async def handle_mode_choice(callback: CallbackQuery, state: FSMContext, bot: Bo
     await bot.delete_message(chat_id, callback.message.message_id)
 
     data = await state.get_data()
+    raw_tracks = data.get("raw_tracks", [])
 
     if choice == "auto":
-        raw_tracks = data.get("raw_tracks", [])
-        user_id = data.get("user_id")
-        username = data.get("username")
-        await state.clear()
-        await execute_download_pipeline(chat_id, user_id, username, raw_tracks, bot)
+        await state.update_data(mode="auto", selected_targets=raw_tracks)
+        await ask_delivery_mode(chat_id, state, bot)
     else:
+        await state.update_data(mode="manual", selected_targets=[], current_index=0)
         await state.set_state(DownloadState.selecting_tracks)
         await show_interactive_selection_step(chat_id, state, bot)
 
@@ -343,21 +457,45 @@ async def handle_mode_choice(callback: CallbackQuery, state: FSMContext, bot: Bo
 
 @dp.callback_query(DownloadState.selecting_tracks, F.data.startswith("sel:"))
 async def handle_track_selection(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    target_id = callback.data.split(":")[1]
+    action = callback.data.split(":")[1]
     chat_id = callback.message.chat.id
     await bot.delete_message(chat_id, callback.message.message_id)
 
     data = await state.get_data()
-    selected_ids = data.get("selected_ids", [])
+    selected_targets = data.get("selected_targets", [])
     current_index = data.get("current_index", 0)
+    current_candidates = data.get("current_candidates", [])
 
-    if target_id != "skip":
-        selected_ids.append(target_id)
+    if action != "skip":
+        try:
+            idx = int(action)
+            if 0 <= idx < len(current_candidates):
+                selected_targets.append(current_candidates[idx]["target"])
+        except ValueError:
+            pass
 
-    await state.update_data(selected_ids=selected_ids, current_index=current_index + 1)
+    await state.update_data(selected_targets=selected_targets, current_index=current_index + 1)
     await callback.answer()
 
     await show_interactive_selection_step(chat_id, state, bot)
+
+
+@dp.callback_query(DownloadState.waiting_for_delivery_mode, F.data.startswith("deliv:"))
+async def handle_delivery_choice(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    delivery = callback.data.split(":")[1]
+    chat_id = callback.message.chat.id
+    await bot.delete_message(chat_id, callback.message.message_id)
+
+    data = await state.get_data()
+    user_id = data.get("user_id")
+    username = data.get("username")
+    source = data.get("source", "yt")
+    targets = data.get("selected_targets") or data.get("raw_tracks", [])
+
+    await state.clear()
+    await callback.answer()
+
+    await execute_download_pipeline(chat_id, user_id, username, targets, source, delivery, bot)
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
@@ -368,13 +506,13 @@ async def handle_text_tracks(message: Message, state: FSMContext):
 
 @dp.message(F.document)
 async def handle_file_tracks(message: Message, state: FSMContext, bot: Bot):
-    if not message.document.file_name.endswith('.txt'):
+    if not message.document.file_name.endswith(".txt"):
         await message.answer("Принимаю только .txt файлы!")
         return
 
     file_info = await bot.get_file(message.document.file_id)
     file_bytes = await bot.download_file(file_info.file_path)
-    content = file_bytes.getvalue().decode('utf-8', errors='ignore')
+    content = file_bytes.getvalue().decode("utf-8", errors="ignore")
 
     tracks = [line.strip() for line in content.split("\n") if line.strip()]
     await initiate_tracks_flow(message, tracks, state)
