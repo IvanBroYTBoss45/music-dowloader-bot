@@ -19,7 +19,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.session.aiohttp import AiohttpSession
 import yt_dlp
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnxl54jBceq2uKGM65zw2U")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
+
 # ⚠️ СПИСОК USER ID ВСЕХ АДМИНОВ (добавляй сюда айдишники через запятую)
 ADMIN_IDS = [7381026134, 8536141131]
 
@@ -146,14 +147,10 @@ def download_tracks_to_dir(
     music_dir.mkdir(parents=True, exist_ok=True)
     is_sc = source == "sc"
 
+    # Базовые настройки скачивания
     ydl_opts = {
         "format": "bestaudio/best",
         "socket_timeout": 30,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "320",
-        }],
         "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
@@ -168,6 +165,29 @@ def download_tracks_to_dir(
                 "player_client": ["android", "ios"],
             }
         }
+
+    # Базовые постпроцессоры (конвертация в MP3)
+    postprocessors = [{
+        "key": "FFmpegExtractAudio",
+        "preferredcodec": "mp3",
+        "preferredquality": "320",
+    }]
+
+    # ⚠️ МАГИЯ ДЛЯ SOUNDCLOUD (Обложки и Теги)
+    if is_sc:
+        ydl_opts["writethumbnail"] = True  # Скачиваем обложку
+        postprocessors.extend([
+            {
+                "key": "FFmpegMetadata",  # Вшиваем исполнителя и название
+                "add_metadata": True,
+            },
+            {
+                "key": "EmbedThumbnail",  # Вшиваем саму картинку в MP3
+                "already_have_thumbnail": False, 
+            }
+        ])
+
+    ydl_opts["postprocessors"] = postprocessors
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         for index, target in enumerate(targets, start=1):
@@ -190,7 +210,8 @@ def download_tracks_to_dir(
             except Exception as e:
                 print(f"[ОШИБКА] Скачивание '{target}': {e}")
 
-    return [f for f in sorted(music_dir.iterdir()) if f.is_file()]
+    # Возвращаем только MP3 файлы (чтобы случайно не запаковать .webp обложки в архив, если они остались)
+    return [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == '.mp3']
 
 
 async def execute_download_pipeline(
