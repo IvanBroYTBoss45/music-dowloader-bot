@@ -20,6 +20,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 import yt_dlp
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
+COOKIES_PATH = Path(os.getenv("YTDL_COOKIES_FILE", "cookies.txt"))
 
 # ⚠️ СПИСОК USER ID ВСЕХ АДМИНОВ (добавляй сюда айдишники через запятую)
 ADMIN_IDS = [7381026134, 8536141131]
@@ -82,6 +83,12 @@ def get_stats():
 # ==============================================================
 
 
+def apply_yt_cookies_if_present(ydl_opts: dict, is_sc: bool):
+    """Подключает cookies.txt для YouTube, если файл существует."""
+    if not is_sc and COOKIES_PATH.is_file():
+        ydl_opts["cookiefile"] = str(COOKIES_PATH)
+
+
 def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[dict]:
     """Ищет варианты треков на YouTube ('yt') или SoundCloud ('sc')."""
     is_sc = source == "sc"
@@ -99,6 +106,7 @@ def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[di
                 "player_client": ["tv", "android", "web"],
             }
         }
+    apply_yt_cookies_if_present(ydl_opts, is_sc)
 
     candidates = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -116,7 +124,6 @@ def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[di
                     else:
                         dur_str = "N/A"
 
-                    # Для SoundCloud приоритет на webpage_url, чтобы не ловить api-v2 ссылки
                     if is_sc:
                         target = entry.get("webpage_url") or entry.get("url") or entry.get("id")
                     else:
@@ -176,6 +183,7 @@ def download_tracks_to_dir(
                 "player_client": ["tv", "android", "web"],
             }
         }
+    apply_yt_cookies_if_present(ydl_opts, is_sc)
 
     postprocessors = [{
         "key": "FFmpegExtractAudio",
@@ -183,7 +191,6 @@ def download_tracks_to_dir(
         "preferredquality": "320",
     }]
 
-    # Обложки и теги для SoundCloud с безопасной конвертацией в jpg
     if is_sc:
         ydl_opts["writethumbnail"] = True
         postprocessors.extend([
@@ -255,9 +262,12 @@ async def execute_download_pipeline(
         )
 
         if not downloaded_files:
+            cookie_hint = ""
+            if source == "yt" and not COOKIES_PATH.is_file():
+                cookie_hint = f"\n\n💡 Подсказка: файл `{COOKIES_PATH}` не найден рядом с ботом — закинь кукисы YouTube в формате Netscape."
             err_details = f"\n\nПричина: {errors[0][:250]}" if errors else ""
             await status_msg.edit_text(
-                f"Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.{err_details}"
+                f"Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.{err_details}{cookie_hint}"
             )
             return
 
@@ -329,10 +339,12 @@ async def start_cmd(message: Message):
 @dp.message(Command("admin"), F.from_user.id.in_(ADMIN_IDS))
 async def admin_stats(message: Message):
     users_count, tracks_count = get_stats()
+    cookie_status = "✅ найден" if COOKIES_PATH.is_file() else "❌ не найден"
     admin_text = (
         "📊 **Статистика бота:**\n\n"
         f"👥 Всего пользователей в БД: `{users_count}`\n"
-        f"🎵 Всего скачано треков: `{tracks_count}`"
+        f"🎵 Всего скачано треков: `{tracks_count}`\n"
+        f"🍪 `cookies.txt`: {cookie_status}"
     )
     await message.answer(admin_text, parse_mode="Markdown")
 
