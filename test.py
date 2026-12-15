@@ -23,11 +23,15 @@ import yt_dlp
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
 COOKIES_PATH = Path(os.getenv("YTDL_COOKIES_FILE", "cookies.txt"))
 
-# Наборы player_client для YouTube в порядке перебора (от менее заезженных к запасным)
 YT_CLIENT_PROFILES: list[list[str]] = [
     ["mweb", "web_embedded"],
     ["tv_embedded", "web"],
     ["web_safari", "mweb"],
+]
+
+YT_FORMAT_CANDIDATES: list[str] = [
+    "bestaudio/best",
+    "ba*/b",
 ]
 
 # ⚠️ СПИСОК USER ID ВСЕХ АДМИНОВ (добавляй сюда айдишники через запятую)
@@ -97,10 +101,15 @@ def apply_yt_cookies_if_present(ydl_opts: dict, is_sc: bool):
         ydl_opts["cookiefile"] = str(COOKIES_PATH)
 
 
-def build_base_ydl_opts(is_sc: bool, music_dir: Path | None = None, clients: list[str] | None = None) -> dict:
-    """Собирает базовый конфиг yt-dlp под источник и набор player_client."""
+def build_base_ydl_opts(
+    is_sc: bool,
+    music_dir: Path | None = None,
+    clients: list[str] | None = None,
+    fmt: str = "bestaudio/best",
+) -> dict:
+    """Собирает базовый конфиг yt-dlp под источник, клиент и формат."""
     opts: dict = {
-        "format": "bestaudio[acodec!=none]/bestaudio/best",
+        "format": fmt,
         "socket_timeout": 30,
         "retries": 2,
         "fragment_retries": 2,
@@ -235,11 +244,12 @@ def download_tracks_to_dir(
     status_msg_id: int,
     loop: asyncio.AbstractEventLoop,
 ) -> tuple[list[Path], list[str]]:
-    """Скачивает треки с YouTube или SoundCloud в MP3 (с перебором player_client для YT)."""
+    """Скачивает треки с YouTube или SoundCloud в MP3 (с перебором клиентов и форматов для YT)."""
     music_dir.mkdir(parents=True, exist_ok=True)
     is_sc = source == "sc"
     errors: list[str] = []
     client_batches = [None] if is_sc else YT_CLIENT_PROFILES
+    format_batches = ["bestaudio/best"] if is_sc else YT_FORMAT_CANDIDATES
 
     for index, target in enumerate(targets, start=1):
         status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
@@ -260,25 +270,29 @@ def download_tracks_to_dir(
         last_err = ""
 
         for clients in client_batches:
-            before_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
-            before_all = {f for f in music_dir.iterdir() if f.is_file()}
-            ydl_opts = build_base_ydl_opts(is_sc=is_sc, music_dir=music_dir, clients=clients)
+            for fmt in format_batches:
+                before_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
+                before_all = {f for f in music_dir.iterdir() if f.is_file()}
+                ydl_opts = build_base_ydl_opts(is_sc=is_sc, music_dir=music_dir, clients=clients, fmt=fmt)
 
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([download_target])
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([download_target])
 
-                after_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
-                if len(after_mp3) > len(before_mp3):
-                    downloaded_this_track = True
-                    break
+                    after_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
+                    if len(after_mp3) > len(before_mp3):
+                        downloaded_this_track = True
+                        break
 
-                _cleanup_partial_files(music_dir, before_all)
-                last_err = "Поток не вернулся для выбранного клиента"
-            except Exception as e:
-                _cleanup_partial_files(music_dir, before_all)
-                last_err = str(e).splitlines()[0]
-                print(f"[ОШИБКА] Скачивание '{target}' ({clients}): {e}")
+                    _cleanup_partial_files(music_dir, before_all)
+                    last_err = "Поток не вернулся для выбранного клиента/формата"
+                except Exception as e:
+                    _cleanup_partial_files(music_dir, before_all)
+                    last_err = str(e).splitlines()[0]
+                    print(f"[ОШИБКА] Скачивание '{target}' ({clients}, {fmt}): {e}")
+
+            if downloaded_this_track:
+                break
 
         if not downloaded_this_track and last_err:
             errors.append(f"{target}: {last_err}")
@@ -318,8 +332,8 @@ async def execute_download_pipeline(
             cookie_hint = ""
             if source == "yt" and not COOKIES_PATH.is_file():
                 cookie_hint = (
-                    f"\n\n💡 Если перебор клиентов не пробьёт антибот YouTube (особенно на VPS/VPN), "
-                    f"понадобится `{COOKIES_PATH}` или другой IP."
+                    f"\n\n💡 Если YouTube продолжает резать форматы без JS-рантайма или кук, "
+                    f"понадобится `{COOKIES_PATH}` или установленный `deno`/`node` на машине с ботом."
                 )
             err_details = f"\n\nПричина: {errors[0][:250]}" if errors else ""
             await status_msg.edit_text(
