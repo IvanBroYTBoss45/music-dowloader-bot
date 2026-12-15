@@ -90,13 +90,13 @@ def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[di
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": True,
+        "extract_flat": "in_playlist",
         "socket_timeout": 15,
     }
     if not is_sc:
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["android", "ios"],
+                "player_client": ["tv", "android", "web"],
             }
         }
 
@@ -116,7 +116,16 @@ def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[di
                     else:
                         dur_str = "N/A"
 
-                    target = entry.get("url") or entry.get("webpage_url") or entry.get("id")
+                    # Для SoundCloud приоритет на webpage_url, чтобы не ловить api-v2 ссылки
+                    if is_sc:
+                        target = entry.get("webpage_url") or entry.get("url") or entry.get("id")
+                    else:
+                        vid_id = entry.get("id")
+                        if vid_id and len(str(vid_id)) == 11:
+                            target = f"https://www.youtube.com/watch?v={vid_id}"
+                        else:
+                            target = entry.get("webpage_url") or entry.get("url") or vid_id
+
                     if not target:
                         continue
 
@@ -142,49 +151,54 @@ def download_tracks_to_dir(
     chat_id: int,
     status_msg_id: int,
     loop: asyncio.AbstractEventLoop,
-) -> list[Path]:
-    """Скачивает треки с YouTube или SoundCloud в MP3 и возвращает список файлов."""
+) -> tuple[list[Path], list[str]]:
+    """Скачивает треки с YouTube или SoundCloud в MP3 и возвращает (список файлов, список ошибок)."""
     music_dir.mkdir(parents=True, exist_ok=True)
     is_sc = source == "sc"
+    errors: list[str] = []
 
-    # Базовые настройки скачивания
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[acodec!=none]/bestaudio/best",
         "socket_timeout": 30,
-        "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
+        "retries": 3,
+        "fragment_retries": 3,
+        "outtmpl": str(music_dir / "%(title).120B.%(ext)s"),
+        "restrictfilenames": False,
+        "windowsfilenames": True,
         "quiet": True,
         "no_warnings": True,
-        "headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
+        "noplaylist": True,
     }
+
     if not is_sc:
         ydl_opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["android", "ios"],
+                "player_client": ["tv", "android", "web"],
             }
         }
 
-    # Базовые постпроцессоры (конвертация в MP3)
     postprocessors = [{
         "key": "FFmpegExtractAudio",
         "preferredcodec": "mp3",
         "preferredquality": "320",
     }]
 
-    # ⚠️ МАГИЯ ДЛЯ SOUNDCLOUD (Обложки и Теги)
+    # Обложки и теги для SoundCloud с безопасной конвертацией в jpg
     if is_sc:
-        ydl_opts["writethumbnail"] = True  # Скачиваем обложку
+        ydl_opts["writethumbnail"] = True
         postprocessors.extend([
             {
-                "key": "FFmpegMetadata",  # Вшиваем исполнителя и название
+                "key": "FFmpegThumbnailsConvertor",
+                "format": "jpg",
+            },
+            {
+                "key": "FFmpegMetadata",
                 "add_metadata": True,
             },
             {
-                "key": "EmbedThumbnail",  # Вшиваем саму картинку в MP3
-                "already_have_thumbnail": False, 
-            }
+                "key": "EmbedThumbnail",
+                "already_have_thumbnail": False,
+            },
         ])
 
     ydl_opts["postprocessors"] = postprocessors
@@ -193,7 +207,7 @@ def download_tracks_to_dir(
         for index, target in enumerate(targets, start=1):
             status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
             asyncio.run_coroutine_threadsafe(
-                bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"),
+                bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id),
                 loop,
             )
 
@@ -208,10 +222,12 @@ def download_tracks_to_dir(
 
                 ydl.download([download_target])
             except Exception as e:
+                err_msg = str(e).splitlines()[0]
                 print(f"[ОШИБКА] Скачивание '{target}': {e}")
+                errors.append(f"{target}: {err_msg}")
 
-    # Возвращаем только MP3 файлы (чтобы случайно не запаковать .webp обложки в архив, если они остались)
-    return [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == '.mp3']
+    files = [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == ".mp3"]
+    return files, errors
 
 
 async def execute_download_pipeline(
@@ -234,12 +250,15 @@ async def execute_download_pipeline(
     loop = asyncio.get_running_loop()
 
     try:
-        downloaded_files = await asyncio.to_thread(
+        downloaded_files, errors = await asyncio.to_thread(
             download_tracks_to_dir, targets, music_dir, source, bot, chat_id, status_msg.message_id, loop
         )
 
         if not downloaded_files:
-            await status_msg.edit_text("Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.")
+            err_details = f"\n\nПричина: {errors[0][:250]}" if errors else ""
+            await status_msg.edit_text(
+                f"Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.{err_details}"
+            )
             return
 
         if delivery == "files":
