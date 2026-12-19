@@ -1,5 +1,4 @@
 import os
-import time
 import shutil
 import asyncio
 import zipfile
@@ -21,18 +20,6 @@ from aiogram.client.session.aiohttp import AiohttpSession
 import yt_dlp
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
-COOKIES_PATH = Path(os.getenv("YTDL_COOKIES_FILE", "cookies.txt"))
-
-YT_CLIENT_PROFILES: list[list[str]] = [
-    ["mweb", "web_embedded"],
-    ["tv_embedded", "web"],
-    ["web_safari", "mweb"],
-]
-
-YT_FORMAT_CANDIDATES: list[str] = [
-    "bestaudio/best",
-    "ba*/b",
-]
 
 # ⚠️ СПИСОК USER ID ВСЕХ АДМИНОВ (добавляй сюда айдишники через запятую)
 ADMIN_IDS = [7381026134, 8536141131]
@@ -95,144 +82,56 @@ def get_stats():
 # ==============================================================
 
 
-def apply_yt_cookies_if_present(ydl_opts: dict, is_sc: bool):
-    """Подключает cookies.txt для YouTube, если файл существует."""
-    if not is_sc and COOKIES_PATH.is_file():
-        ydl_opts["cookiefile"] = str(COOKIES_PATH)
-
-
-def build_base_ydl_opts(
-    is_sc: bool,
-    music_dir: Path | None = None,
-    clients: list[str] | None = None,
-    fmt: str = "bestaudio/best",
-) -> dict:
-    """Собирает базовый конфиг yt-dlp под источник, клиент и формат."""
-    opts: dict = {
-        "format": fmt,
-        "socket_timeout": 30,
-        "retries": 2,
-        "fragment_retries": 2,
-        "restrictfilenames": False,
-        "windowsfilenames": True,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-    }
-
-    if music_dir is not None:
-        opts["outtmpl"] = str(music_dir / "%(title).120B.%(ext)s")
-
-    if not is_sc and clients:
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": clients,
-            }
-        }
-
-    apply_yt_cookies_if_present(opts, is_sc)
-
-    postprocessors: list[dict] = [{
-        "key": "FFmpegExtractAudio",
-        "preferredcodec": "mp3",
-        "preferredquality": "320",
-    }]
-
-    if is_sc:
-        opts["writethumbnail"] = True
-        postprocessors.extend([
-            {
-                "key": "FFmpegThumbnailsConvertor",
-                "format": "jpg",
-            },
-            {
-                "key": "FFmpegMetadata",
-                "add_metadata": True,
-            },
-            {
-                "key": "EmbedThumbnail",
-                "already_have_thumbnail": False,
-            },
-        ])
-
-    opts["postprocessors"] = postprocessors
-    return opts
-
-
 def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[dict]:
-    """Ищет варианты треков на YouTube ('yt') или SoundCloud ('sc') с перебором клиентов."""
+    """Ищет варианты треков на YouTube ('yt') или SoundCloud ('sc')."""
     is_sc = source == "sc"
     prefix = f"scsearch{limit}:" if is_sc else f"ytsearch{limit}:"
-    client_batches = [None] if is_sc else YT_CLIENT_PROFILES
 
-    for clients in client_batches:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": "in_playlist",
-            "socket_timeout": 15,
-        }
-        if not is_sc and clients:
-            ydl_opts["extractor_args"] = {
-                "youtube": {
-                    "player_client": clients,
-                }
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "socket_timeout": 15,
+    }
+    if not is_sc:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android", "ios"],
             }
-        apply_yt_cookies_if_present(ydl_opts, is_sc)
+        }
 
-        candidates = []
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                res = ydl.extract_info(f"{prefix}{query}", download=False)
-                if res and "entries" in res:
-                    for entry in res["entries"]:
-                        if not entry:
-                            continue
-                        duration_sec = entry.get("duration")
-                        if duration_sec:
-                            mins = int(duration_sec // 60)
-                            secs = int(duration_sec % 60)
-                            dur_str = f"{mins}:{secs:02d}"
-                        else:
-                            dur_str = "N/A"
+    candidates = []
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            res = ydl.extract_info(f"{prefix}{query}", download=False)
+            if res and "entries" in res:
+                for entry in res["entries"]:
+                    if not entry:
+                        continue
+                    duration_sec = entry.get("duration")
+                    if duration_sec:
+                        mins = int(duration_sec // 60)
+                        secs = int(duration_sec % 60)
+                        dur_str = f"{mins}:{secs:02d}"
+                    else:
+                        dur_str = "N/A"
 
-                        if is_sc:
-                            target = entry.get("webpage_url") or entry.get("url") or entry.get("id")
-                        else:
-                            vid_id = entry.get("id")
-                            if vid_id and len(str(vid_id)) == 11:
-                                target = f"https://www.youtube.com/watch?v={vid_id}"
-                            else:
-                                target = entry.get("webpage_url") or entry.get("url") or vid_id
+                    target = entry.get("url") or entry.get("webpage_url") or entry.get("id")
+                    if not target:
+                        continue
 
-                        if not target:
-                            continue
+                    title = entry.get("title", "Без названия")
+                    uploader = entry.get("uploader")
+                    label = f"{uploader} - {title}" if is_sc and uploader else title
 
-                        title = entry.get("title", "Без названия")
-                        uploader = entry.get("uploader")
-                        label = f"{uploader} - {title}" if is_sc and uploader else title
-
-                        candidates.append({
-                            "target": str(target),
-                            "title": label,
-                            "duration": dur_str,
-                        })
-                if candidates:
-                    return candidates
-            except Exception as e:
-                print(f"[ОШИБКА ПОИСКА {source} {clients}] {query}: {e}")
-
-    return []
-
-
-def _cleanup_partial_files(music_dir: Path, before_files: set[Path]):
-    """Удаляет недокачанные/временные файлы неудачной попытки, чтобы не мешали следующему клиенту."""
-    for p in music_dir.iterdir():
-        if p.is_file() and p not in before_files and p.suffix.lower() != ".mp3":
-            try:
-                p.unlink(missing_ok=True)
-            except Exception:
-                pass
+                    candidates.append({
+                        "target": str(target),
+                        "title": label,
+                        "duration": dur_str,
+                    })
+        except Exception as e:
+            print(f"[ОШИБКА ПОИСКА {source}] {query}: {e}")
+    return candidates
 
 
 def download_tracks_to_dir(
@@ -243,65 +142,76 @@ def download_tracks_to_dir(
     chat_id: int,
     status_msg_id: int,
     loop: asyncio.AbstractEventLoop,
-) -> tuple[list[Path], list[str]]:
-    """Скачивает треки с YouTube или SoundCloud в MP3 (с перебором клиентов и форматов для YT)."""
+) -> list[Path]:
+    """Скачивает треки с YouTube или SoundCloud в MP3 и возвращает список файлов."""
     music_dir.mkdir(parents=True, exist_ok=True)
     is_sc = source == "sc"
-    errors: list[str] = []
-    client_batches = [None] if is_sc else YT_CLIENT_PROFILES
-    format_batches = ["bestaudio/best"] if is_sc else YT_FORMAT_CANDIDATES
 
-    for index, target in enumerate(targets, start=1):
-        status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
-        asyncio.run_coroutine_threadsafe(
-            bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id),
-            loop,
-        )
+    # Базовые настройки скачивания
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "socket_timeout": 30,
+        "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+    }
+    if not is_sc:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android", "ios"],
+            }
+        }
 
-        if target.startswith("http://") or target.startswith("https://"):
-            download_target = target
-        elif not is_sc and len(target) == 11 and " " not in target:
-            download_target = f"https://www.youtube.com/watch?v={target}"
-        else:
-            prefix = "scsearch1:" if is_sc else "ytsearch1:"
-            download_target = f"{prefix}{target}"
+    # Базовые постпроцессоры (конвертация в MP3)
+    postprocessors = [{
+        "key": "FFmpegExtractAudio",
+        "preferredcodec": "mp3",
+        "preferredquality": "320",
+    }]
 
-        downloaded_this_track = False
-        last_err = ""
+    # ⚠️ МАГИЯ ДЛЯ SOUNDCLOUD (Обложки и Теги)
+    if is_sc:
+        ydl_opts["writethumbnail"] = True  # Скачиваем обложку
+        postprocessors.extend([
+            {
+                "key": "FFmpegMetadata",  # Вшиваем исполнителя и название
+                "add_metadata": True,
+            },
+            {
+                "key": "EmbedThumbnail",  # Вшиваем саму картинку в MP3
+                "already_have_thumbnail": False, 
+            }
+        ])
 
-        for clients in client_batches:
-            for fmt in format_batches:
-                before_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
-                before_all = {f for f in music_dir.iterdir() if f.is_file()}
-                ydl_opts = build_base_ydl_opts(is_sc=is_sc, music_dir=music_dir, clients=clients, fmt=fmt)
+    ydl_opts["postprocessors"] = postprocessors
 
-                try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        ydl.download([download_target])
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        for index, target in enumerate(targets, start=1):
+            status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
+            asyncio.run_coroutine_threadsafe(
+                bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"),
+                loop,
+            )
 
-                    after_mp3 = {f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"}
-                    if len(after_mp3) > len(before_mp3):
-                        downloaded_this_track = True
-                        break
+            try:
+                if target.startswith("http://") or target.startswith("https://"):
+                    download_target = target
+                elif not is_sc and len(target) == 11 and " " not in target:
+                    download_target = f"https://www.youtube.com/watch?v={target}"
+                else:
+                    prefix = "scsearch1:" if is_sc else "ytsearch1:"
+                    download_target = f"{prefix}{target}"
 
-                    _cleanup_partial_files(music_dir, before_all)
-                    last_err = "Поток не вернулся для выбранного клиента/формата"
-                except Exception as e:
-                    _cleanup_partial_files(music_dir, before_all)
-                    last_err = str(e).splitlines()[0]
-                    print(f"[ОШИБКА] Скачивание '{target}' ({clients}, {fmt}): {e}")
+                ydl.download([download_target])
+            except Exception as e:
+                print(f"[ОШИБКА] Скачивание '{target}': {e}")
 
-            if downloaded_this_track:
-                break
-
-        if not downloaded_this_track and last_err:
-            errors.append(f"{target}: {last_err}")
-
-        if index < len(targets):
-            time.sleep(1.5)
-
-    files = [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == ".mp3"]
-    return files, errors
+    # Возвращаем только MP3 файлы (чтобы случайно не запаковать .webp обложки в архив, если они остались)
+    return [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == '.mp3']
 
 
 async def execute_download_pipeline(
@@ -324,21 +234,12 @@ async def execute_download_pipeline(
     loop = asyncio.get_running_loop()
 
     try:
-        downloaded_files, errors = await asyncio.to_thread(
+        downloaded_files = await asyncio.to_thread(
             download_tracks_to_dir, targets, music_dir, source, bot, chat_id, status_msg.message_id, loop
         )
 
         if not downloaded_files:
-            cookie_hint = ""
-            if source == "yt" and not COOKIES_PATH.is_file():
-                cookie_hint = (
-                    f"\n\n💡 Если YouTube продолжает резать форматы без JS-рантайма или кук, "
-                    f"понадобится `{COOKIES_PATH}` или установленный `deno`/`node` на машине с ботом."
-                )
-            err_details = f"\n\nПричина: {errors[0][:250]}" if errors else ""
-            await status_msg.edit_text(
-                f"Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.{err_details}{cookie_hint}"
-            )
+            await status_msg.edit_text("Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.")
             return
 
         if delivery == "files":
@@ -409,12 +310,10 @@ async def start_cmd(message: Message):
 @dp.message(Command("admin"), F.from_user.id.in_(ADMIN_IDS))
 async def admin_stats(message: Message):
     users_count, tracks_count = get_stats()
-    cookie_status = "✅ найден" if COOKIES_PATH.is_file() else "❌ не найден"
     admin_text = (
         "📊 **Статистика бота:**\n\n"
         f"👥 Всего пользователей в БД: `{users_count}`\n"
-        f"🎵 Всего скачано треков: `{tracks_count}`\n"
-        f"🍪 `cookies.txt`: {cookie_status}"
+        f"🎵 Всего скачано треков: `{tracks_count}`"
     )
     await message.answer(admin_text, parse_mode="Markdown")
 
