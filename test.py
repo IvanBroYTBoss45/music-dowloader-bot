@@ -21,7 +21,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.session.aiohttp import AiohttpSession
 
-from search import search_candidates
+from search import DATA_DIR, log_yt_env_status, search_candidates
 from downloader import execute_download_pipeline
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
@@ -33,7 +33,8 @@ MAX_TRACKS_LIMIT = 7
 
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
-DB_PATH = "bot_database.db"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = str(DATA_DIR / "bot_database.db")
 
 
 class DownloadState(StatesGroup):
@@ -338,6 +339,7 @@ async def handle_file_tracks(message: Message, state: FSMContext, bot: Bot):
 
 async def main():
     init_db()
+    log_yt_env_status()
 
     async with AiohttpSession(timeout=60) as session:
         bot = Bot(token=BOT_TOKEN, session=session)

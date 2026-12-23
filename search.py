@@ -1,10 +1,71 @@
 import os
+import shutil
 from pathlib import Path
 
 import yt_dlp
 
-# Путь к cookies.txt для YouTube (можно переопределить через переменную окружения YT_COOKIES_FILE)
-COOKIES_FILE = Path(os.getenv("YT_COOKIES_FILE", Path(__file__).resolve().parent / "cookies.txt"))
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.getenv("DATA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    # На Bothost постоянное хранилище всегда в /app/data, даже если DATA_DIR не задан в env
+    bothost_data = Path("/app/data")
+    if bothost_data.is_dir():
+        return bothost_data
+    return BASE_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+
+# Путь по умолчанию (сохраняем совместимость, если где-то обращаются к search.COOKIES_FILE)
+COOKIES_FILE = Path(os.getenv("YT_COOKIES_FILE", str(DATA_DIR / "cookies.txt")))
+
+
+def get_cookies_file() -> Path | None:
+    """Ищет cookies.txt: YT_COOKIES_FILE -> DATA_DIR/cookies.txt -> BASE_DIR/cookies.txt."""
+    candidates = []
+    env_cookies = os.getenv("YT_COOKIES_FILE")
+    if env_cookies:
+        candidates.append(Path(env_cookies))
+    candidates.extend([
+        COOKIES_FILE,
+        DATA_DIR / "cookies.txt",
+        BASE_DIR / "cookies.txt",
+    ])
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def find_deno_path() -> str | None:
+    """Ищет бинарник Deno: DATA_DIR/bin -> PATH -> ~/.deno/bin."""
+    exe_name = "deno.exe" if os.name == "nt" else "deno"
+    candidates = [
+        DATA_DIR / "bin" / exe_name,
+        Path("/app/data/bin") / exe_name,
+        Path.home() / ".deno" / "bin" / exe_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return shutil.which("deno")
+
+
+def log_yt_env_status() -> None:
+    """Печатает в лог, какие пути DATA_DIR, cookies.txt и Deno реально подхватились."""
+    cookies = get_cookies_file()
+    deno = find_deno_path()
+    print(f"[YT ENV] DATA_DIR: {DATA_DIR}")
+    if cookies:
+        print(f"[YT ENV] cookies.txt: {cookies} ({cookies.stat().st_size} bytes)")
+    else:
+        print("[YT ENV] cookies.txt: НЕ НАЙДЕН (YouTube может требовать вход)")
+    print(f"[YT ENV] deno: {deno or 'НЕ НАЙДЕН'}")
+
 
 # Профили клиентов YouTube.
 # yt-dlp default идёт первым, т.к. отдаёт все аудиоформаты (включая чистый audio-only 251).
@@ -54,10 +115,12 @@ YT_CLIENT_PROFILES = [
 def add_yt_common_opts(base_ydl_opts: dict) -> dict:
     """Добавляет общие параметры YouTube: Deno JS runtime, ejs:github и cookies.txt."""
     opts = dict(base_ydl_opts)
-    opts["js_runtimes"] = {"deno": {"path": None}}
+    deno_path = find_deno_path()
+    opts["js_runtimes"] = {"deno": {"path": deno_path}}
     opts["remote_components"] = ["ejs:github"]
-    if COOKIES_FILE.is_file():
-        opts["cookiefile"] = str(COOKIES_FILE)
+    cookies = get_cookies_file()
+    if cookies:
+        opts["cookiefile"] = str(cookies)
     return opts
 
 

@@ -31,7 +31,7 @@ def download_tracks_to_dir(
 
     # Базовые настройки скачивания
     base_ydl_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "socket_timeout": 30,
         "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
         "quiet": True,
