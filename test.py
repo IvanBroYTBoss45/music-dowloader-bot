@@ -1,7 +1,5 @@
 import os
-import shutil
 import asyncio
-import zipfile
 import subprocess
 import sqlite3
 from pathlib import Path
@@ -10,14 +8,21 @@ import static_ffmpeg
 # Прописываем путь к ffmpeg в систему автоматически
 static_ffmpeg.add_paths()
 
+# Подкидываем локальный Deno (~/.deno/bin) в PATH, если он ещё не там (на хостинге в Docker он уже в /usr/local/bin)
+_deno_bin = Path.home() / ".deno" / "bin"
+if _deno_bin.is_dir() and str(_deno_bin) not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = str(_deno_bin) + os.pathsep + os.environ.get("PATH", "")
+
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.session.aiohttp import AiohttpSession
-import yt_dlp
+
+from search import search_candidates
+from downloader import execute_download_pipeline
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw2U")
 
@@ -25,7 +30,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8815241508:AAHt-iNsD7I6rfnx154jBceq2uKGM65zw
 ADMIN_IDS = [7381026134, 8536141131]
 
 MAX_TRACKS_LIMIT = 7
-MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # Лимит Telegram Bot API (50 MB)
 
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
@@ -80,221 +84,6 @@ def get_stats():
         total_tracks = cursor.fetchone()[0]
         return total_users, total_tracks
 # ==============================================================
-
-
-def search_candidates(query: str, source: str = "yt", limit: int = 5) -> list[dict]:
-    """Ищет варианты треков на YouTube ('yt') или SoundCloud ('sc')."""
-    is_sc = source == "sc"
-    prefix = f"scsearch{limit}:" if is_sc else f"ytsearch{limit}:"
-
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "socket_timeout": 15,
-    }
-    if not is_sc:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios"],
-            }
-        }
-
-    candidates = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        try:
-            res = ydl.extract_info(f"{prefix}{query}", download=False)
-            if res and "entries" in res:
-                for entry in res["entries"]:
-                    if not entry:
-                        continue
-                    duration_sec = entry.get("duration")
-                    if duration_sec:
-                        mins = int(duration_sec // 60)
-                        secs = int(duration_sec % 60)
-                        dur_str = f"{mins}:{secs:02d}"
-                    else:
-                        dur_str = "N/A"
-
-                    target = entry.get("url") or entry.get("webpage_url") or entry.get("id")
-                    if not target:
-                        continue
-
-                    title = entry.get("title", "Без названия")
-                    uploader = entry.get("uploader")
-                    label = f"{uploader} - {title}" if is_sc and uploader else title
-
-                    candidates.append({
-                        "target": str(target),
-                        "title": label,
-                        "duration": dur_str,
-                    })
-        except Exception as e:
-            print(f"[ОШИБКА ПОИСКА {source}] {query}: {e}")
-    return candidates
-
-
-def download_tracks_to_dir(
-    targets: list[str],
-    music_dir: Path,
-    source: str,
-    bot: Bot,
-    chat_id: int,
-    status_msg_id: int,
-    loop: asyncio.AbstractEventLoop,
-) -> list[Path]:
-    """Скачивает треки с YouTube или SoundCloud в MP3 и возвращает список файлов."""
-    music_dir.mkdir(parents=True, exist_ok=True)
-    is_sc = source == "sc"
-
-    # Базовые настройки скачивания
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "socket_timeout": 30,
-        "outtmpl": str(music_dir / "%(title)s.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
-    }
-    if not is_sc:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios"],
-            }
-        }
-
-    # Базовые постпроцессоры (конвертация в MP3)
-    postprocessors = [{
-        "key": "FFmpegExtractAudio",
-        "preferredcodec": "mp3",
-        "preferredquality": "320",
-    }]
-
-    # ⚠️ МАГИЯ ДЛЯ SOUNDCLOUD (Обложки и Теги)
-    if is_sc:
-        ydl_opts["writethumbnail"] = True  # Скачиваем обложку
-        postprocessors.extend([
-            {
-                "key": "FFmpegMetadata",  # Вшиваем исполнителя и название
-                "add_metadata": True,
-            },
-            {
-                "key": "EmbedThumbnail",  # Вшиваем саму картинку в MP3
-                "already_have_thumbnail": False, 
-            }
-        ])
-
-    ydl_opts["postprocessors"] = postprocessors
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        for index, target in enumerate(targets, start=1):
-            status_text = f"⏳ Скачиваю трек {index} из {len(targets)}..."
-            asyncio.run_coroutine_threadsafe(
-                bot.edit_message_text(status_text, chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"),
-                loop,
-            )
-
-            try:
-                if target.startswith("http://") or target.startswith("https://"):
-                    download_target = target
-                elif not is_sc and len(target) == 11 and " " not in target:
-                    download_target = f"https://www.youtube.com/watch?v={target}"
-                else:
-                    prefix = "scsearch1:" if is_sc else "ytsearch1:"
-                    download_target = f"{prefix}{target}"
-
-                ydl.download([download_target])
-            except Exception as e:
-                print(f"[ОШИБКА] Скачивание '{target}': {e}")
-
-    # Возвращаем только MP3 файлы (чтобы случайно не запаковать .webp обложки в архив, если они остались)
-    return [f for f in sorted(music_dir.iterdir()) if f.is_file() and f.suffix.lower() == '.mp3']
-
-
-async def execute_download_pipeline(
-    chat_id: int,
-    user_id: int,
-    username: str,
-    targets: list[str],
-    source: str,
-    delivery: str,
-    bot: Bot,
-):
-    """Единый пайплайн скачивания и отправки архивом (.zip) или отдельными файлами."""
-    if not targets:
-        await bot.send_message(chat_id, "Нет треков для скачивания!")
-        return
-
-    status_msg = await bot.send_message(chat_id, f"Принято! Начинаю обработку {len(targets)} треков...")
-    user_dir = Path(f"downloads/user_{user_id}_{status_msg.message_id}")
-    music_dir = user_dir / "music"
-    loop = asyncio.get_running_loop()
-
-    try:
-        downloaded_files = await asyncio.to_thread(
-            download_tracks_to_dir, targets, music_dir, source, bot, chat_id, status_msg.message_id, loop
-        )
-
-        if not downloaded_files:
-            await status_msg.edit_text("Ни одного трека не удалось скачать. Возможно, источник заблокировал запрос.")
-            return
-
-        if delivery == "files":
-            await status_msg.edit_text(f"🎵 Отправляю треки файлами ({len(downloaded_files)} шт.)...")
-            sent_count = 0
-            for file in downloaded_files:
-                file_size = file.stat().st_size
-                if file_size > MAX_FILE_SIZE_BYTES:
-                    size_mb = round(file_size / (1024 * 1024), 2)
-                    await bot.send_message(
-                        chat_id,
-                        f"⚠️ Файл `{file.name}` весит {size_mb} МБ и превышает лимит Telegram Bot API (50 МБ) — пропущен.",
-                        parse_mode="Markdown",
-                    )
-                    continue
-
-                await bot.send_document(chat_id, FSInputFile(file, filename=file.name))
-                sent_count += 1
-
-            if sent_count > 0:
-                log_user_and_tracks(user_id, username, sent_count)
-                await status_msg.edit_text(f"✅ Готово! Отправлено файлов: {sent_count}.")
-            else:
-                await status_msg.edit_text("❌ Не удалось отправить ни один файл из-за лимита размера.")
-        else:
-            zip_path = user_dir / "tracks.zip"
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                for file in downloaded_files:
-                    zip_file.write(file, arcname=file.name)
-
-            if not zip_path.exists() or zip_path.stat().st_size <= 22:
-                await status_msg.edit_text("Архив получился пустым.")
-                return
-
-            zip_size = zip_path.stat().st_size
-            if zip_size > MAX_FILE_SIZE_BYTES:
-                size_mb = round(zip_size / (1024 * 1024), 2)
-                await status_msg.edit_text(
-                    f"❌ Итоговый архив весит {size_mb} МБ, что превышает лимит Telegram Bot API (50 МБ).\n"
-                    "Попробуйте уменьшить количество треков или выбрать менее длительные аудиозаписи."
-                )
-                return
-
-            await status_msg.edit_text("🤐 Упаковываю в архив и отправляю...")
-            document = FSInputFile(zip_path, filename="music_archive.zip")
-            await bot.send_document(chat_id, document)
-
-            log_user_and_tracks(user_id, username, len(downloaded_files))
-            await status_msg.edit_text("✅ Архив отправлен!")
-
-    except Exception as err:
-        await bot.send_message(chat_id, f"Ошибка при обработке: {err}")
-    finally:
-        if user_dir.exists():
-            shutil.rmtree(user_dir, ignore_errors=True)
 
 
 @dp.message(CommandStart())
@@ -423,7 +212,7 @@ async def initiate_tracks_flow(message: Message, tracks: list[str], state: FSMCo
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="▶️ YouTube", callback_data="src:yt"),
-            InlineKeyboardButton(text="☁️ SoundCloud", callback_data="src:sc"),
+            InlineKeyboardButton(text="☁️ SoundCloud (недоступен)", callback_data="src:sc"),
         ]
     ])
 
@@ -436,6 +225,13 @@ async def initiate_tracks_flow(message: Message, tracks: list[str], state: FSMCo
 @dp.callback_query(DownloadState.waiting_for_source, F.data.startswith("src:"))
 async def handle_source_choice(callback: CallbackQuery, state: FSMContext):
     source = callback.data.split(":")[1]
+    if source == "sc":
+        await callback.answer(
+            "SoundCloud временно недоступен — проект в доработке после усиления защиты (DRM). Выбери YouTube!",
+            show_alert=True,
+        )
+        return
+
     await state.update_data(source=source)
     await state.set_state(DownloadState.waiting_for_mode_choice)
 
@@ -515,7 +311,9 @@ async def handle_delivery_choice(callback: CallbackQuery, state: FSMContext, bot
     await state.clear()
     await callback.answer()
 
-    await execute_download_pipeline(chat_id, user_id, username, targets, source, delivery, bot)
+    await execute_download_pipeline(
+        chat_id, user_id, username, targets, source, delivery, bot, on_success=log_user_and_tracks
+    )
 
 
 @dp.message(F.text & ~F.text.startswith("/"))

@@ -1,5 +1,4 @@
-aiogram
-yt_dlp
+aiogram==3.28.0
+pydantic>=2.4.1,<2.14
+yt-dlp[default]
 static-ffmpeg
-subprocess
-sqlite3
